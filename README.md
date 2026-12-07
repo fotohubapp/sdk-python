@@ -28,7 +28,7 @@
 - **Video Generation** — Veo, Seedance and more; the call blocks and returns the finished URL
 - **Music, SFX and Speech** — AI-generated music, sound effects and TTS
 - **Virtual Try-On** — dress a person photo in a garment, or a full top + bottom outfit in one call
-- **Chat / LLM** — OpenAI-shaped chat completions, plus premium Claude-class models
+- **Chat / LLM** — OpenAI-shaped chat completions with streaming and tool calls
 - **Gabriel AI** — routes a natural-language request to the right feature and model
 - **3D Generation** — image-to-mesh and text-to-mesh jobs with polling helpers
 - **Stability Tools** — upscale, erase, inpaint, outpaint, recolor, style transfer
@@ -295,7 +295,7 @@ response = client.chat(
         {"role": "system", "content": "You are a helpful assistant."},
         {"role": "user", "content": "Explain quantum computing in simple terms."},
     ],
-    model="gpt-4o",
+    model="gpt-5.6-terra",
     temperature=0.7,
     max_tokens=1000,
 )
@@ -303,25 +303,58 @@ print(response["choices"][0]["message"]["content"])
 print(response["credits_used"])
 ```
 
-`chat()` accepts exactly four model IDs — `gemini-flash` (default),
-`gemini-pro`, `gpt-4o`, `claude-sonnet`. Anything else is rejected with `400`.
-For premium Claude-class models use `chat_claude()`, which takes a full model ID
-and a `system=` prompt (`chat_bedrock()` is a deprecated alias kept for
-compatibility).
+Current chat models: `gpt-5.6-sol` (most capable), `gpt-5.6-terra` (balanced),
+`gpt-5.6-luna` (fast, cheapest, the default), `gpt-5.4` and `gpt-5.4-mini`.
+`GET /v1/models` is the live list. Retired ids (`claude-*`, `nova-*` and other
+former chat models) return `400 model_not_available`; `gpt-4o` is served as
+`gpt-5.4`. `chat_claude()` and `chat_bedrock()` keep their names and paths but
+now take the same GPT ids (default `gpt-5.6-terra`) and a `system=` prompt.
 
 `credits_used` is the authoritative charge; `usage` is passed through from the
 provider and can be `{}`.
 
 ### Streaming Chat
 
-> **`chat(stream=True)` is not supported and raises `ValueError`.**
-> `/v1/ai/chat/completions` accepts the flag for OpenAI compatibility and then
-> ignores it, returning one complete JSON body. The stream iterator would find no
-> SSE frames in that body and yield nothing while the request was still billed,
-> so the SDK refuses before sending.
+`chat(stream=True)` returns an iterator over OpenAI-compatible
+`chat.completion.chunk` frames. A final usage chunk precedes `[DONE]`.
 
-The one streaming endpoint on the platform is `POST /v1/ai/agent/stream`. It has
-no SDK wrapper yet — call it over plain HTTP. Frames carry a `type`
+```python
+with client.chat(
+    messages=[{"role": "user", "content": "Write a short poem about the sea."}],
+    model="gpt-5.6-luna",
+    stream=True,
+) as stream:
+    for chunk in stream:
+        if chunk.delta_content:
+            print(chunk.delta_content, end="")
+```
+
+On the async client use `async with await client.chat(..., stream=True) as stream`
+and `async for chunk in stream`.
+
+### Tool calls
+
+Pass OpenAI-style `tools` and optionally `tool_choice`. When the model calls a
+tool, `choices[0]["message"]["tool_calls"]` is set and `finish_reason` is
+`"tool_calls"`.
+
+```python
+resp = client.chat(
+    messages=[{"role": "user", "content": "Weather in Warsaw?"}],
+    tools=[{
+        "type": "function",
+        "function": {
+            "name": "get_weather",
+            "description": "Current weather for a city",
+            "parameters": {"type": "object", "properties": {"city": {"type": "string"}}},
+        },
+    }],
+    tool_choice="auto",
+)
+```
+
+Agent runs stream from `POST /v1/ai/agent/stream` (accepts `messages` or a `task`
+string, default model `gpt-5.6-terra`). It has no SDK wrapper yet — call it over plain HTTP. Frames carry a `type`
 (`text_delta`, `tool_use`, `done`, `error`) and the stream ends at `data: [DONE]`:
 
 ```python
@@ -334,7 +367,7 @@ resp = requests.post(
     "https://apis.fotohub.app/v1/ai/agent/stream",
     headers={"Authorization": f"Bearer {os.environ['FOTOHUB_API_KEY']}"},
     json={
-        "model": "claude-sonnet-4.6",
+        "model": "gpt-5.6-terra",
         "messages": [{"role": "user", "content": "Write a short poem about the sea."}],
     },
     stream=True,
@@ -500,9 +533,6 @@ asyncio.run(main())
 the gather while the others keep running server-side — and you are still billed
 for them.
 
-`await client.chat(..., stream=True)` raises `ValueError` on the async client
-too, for the same reason as the sync one.
-
 ## Error Handling
 
 The SDK raises typed exceptions for all error conditions:
@@ -575,7 +605,7 @@ The API returns FastAPI's `{"detail": "..."}` envelope, so in practice they are
 
 Two failure modes that are **not** exceptions and need an explicit check:
 
-- **`chat(stream=True)`** raises `ValueError` before sending — see
+- **`chat(stream=True)`** returns an iterator; errors that happen mid-stream arrive as frames. See
   [Streaming Chat](#streaming-chat).
 - **A partially failed try-on outfit completes rather than fails.** The top-only
   render comes back, one credit is refunded, and
@@ -729,9 +759,9 @@ retry with the same id returns the first job and is never billed twice.
 
 | Method | Description |
 |--------|-------------|
-| `chat(messages, *, model, temperature, max_tokens)` | Chat completion. `stream=True` raises `ValueError` |
-| `chat_claude(messages, *, model, temperature, max_tokens, system)` | Premium Claude-class chat |
-| `chat_bedrock(messages, *, model, temperature, max_tokens, system)` | Deprecated alias of `chat_claude()` (same `POST /v1/ai/chat/claude` endpoint), kept for compatibility |
+| `chat(messages, *, model, temperature, max_tokens, stream, tools, tool_choice)` | Chat completion; `stream=True` returns a chunk iterator |
+| `chat_claude(messages, *, model, temperature, max_tokens, system)` | Premium-tier chat (GPT ids) |
+| `chat_bedrock(messages, *, model, temperature, max_tokens, system)` | Deprecated alias of `chat_claude` |
 | `analyze_image(image_url, *, features)` | Vision analysis |
 | `enhance_prompt(prompt, *, style)` | Rewrite a prompt for image models |
 | `translate(text, target_language, *, source_language)` | Translate text |

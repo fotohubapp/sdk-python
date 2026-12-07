@@ -43,7 +43,7 @@ from .exceptions import (
 )
 from .streaming import AsyncChatStream, ChatStream
 
-__version__ = "1.13.0"
+__version__ = "1.14.0"
 
 __all__ = [
     # Clients

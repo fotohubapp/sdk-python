@@ -43,13 +43,14 @@ DEFAULT_VIDEO_MODEL = "veo-2"
 #: Seedance is the one video family that runs asynchronously (202 + job_id), so
 #: it has its own method rather than being reachable through generate_video().
 DEFAULT_SEEDANCE_MODEL = "seedance-2-5"
-DEFAULT_CHAT_MODEL = "gemini-flash"
-DEFAULT_CLAUDE_MODEL = "claude-sonnet-4.6"
-# Kept for compatibility with older releases — prefer DEFAULT_CLAUDE_MODEL.
+DEFAULT_CHAT_MODEL = "gpt-5.6-luna"
+DEFAULT_CLAUDE_MODEL = "gpt-5.6-terra"
+# Backwards-compat aliases for the premium chat default (now a GPT model).
+DEFAULT_PREMIUM_CHAT_MODEL = DEFAULT_CLAUDE_MODEL
 DEFAULT_BEDROCK_MODEL = DEFAULT_CLAUDE_MODEL
 DEFAULT_MUSIC_MODEL = "minimax"
 DEFAULT_SPEECH_MODEL = "google"
-SDK_VERSION = "1.13.0"
+SDK_VERSION = "1.14.0"
 
 #: Header the API reads to de-duplicate a retried charged request. The SDK sends
 #: one automatically on every guarded POST — see `_idempotency_key_for`.
@@ -749,9 +750,12 @@ class FotoHub(_BaseClient):
         for attempt in range(self.max_retries):
             try:
                 if stream:
-                    response = self._client.stream(
-                        method, path, json=json_data, params=params
-                    ).__enter__()
+                    response = self._client.send(
+                        self._client.build_request(
+                            method, path, json=json_data, params=params
+                        ),
+                        stream=True,
+                    )
                 else:
                     response = self._client.request(
                         method, path, json=json_data, params=params,
@@ -760,6 +764,9 @@ class FotoHub(_BaseClient):
 
                 if response.status_code < 400:
                     return response
+
+                if stream:
+                    response.read()
 
                 if self._should_retry(
                     response, idempotent=idem_key is not None,
@@ -1522,52 +1529,53 @@ class FotoHub(_BaseClient):
         temperature: float = 0.7,
         max_tokens: int = 2048,
         stream: bool = False,
+        tools: Optional[list[dict[str, Any]]] = None,
+        tool_choice: Optional[Union[str, dict[str, Any]]] = None,
     ) -> Union[dict[str, Any], ChatStream]:
         """Send a chat completion request (OpenAI-compatible).
 
         Args:
             messages: List of message dicts with ``role`` and ``content``.
-            model: LLM model (default: gemini-flash). Only ``gemini-flash``,
-                ``gemini-pro``, ``gpt-4o`` and ``claude-sonnet`` are accepted;
-                anything else is rejected with 400 rather than silently
-                substituted.
+            model: LLM model (default: ``gpt-5.6-luna``). Current models are
+                ``gpt-5.6-sol`` (most capable), ``gpt-5.6-terra`` (balanced),
+                ``gpt-5.6-luna`` (fast, cheapest), ``gpt-5.4`` and
+                ``gpt-5.4-mini``. ``GET /v1/models`` is the live list. Retired
+                ids such as ``claude-*`` and ``nova-*`` are rejected with 400
+                ``model_not_available``; ``gpt-4o`` is served as ``gpt-5.4``.
             temperature: Sampling temperature (0-2, default: 0.7).
             max_tokens: Maximum tokens in the response.
-            stream: Not supported -- see Raises.
+            stream: When True, return a ChatStream over OpenAI-compatible
+                ``chat.completion.chunk`` SSE frames (a final usage chunk
+                precedes ``[DONE]``).
+            tools: OpenAI-style tool definitions. When the model calls one,
+                ``choices[0].message.tool_calls`` is set and ``finish_reason``
+                is ``"tool_calls"``.
+            tool_choice: ``"auto"``, ``"none"``, ``"required"`` or a
+                ``{"type": "function", "function": {"name": ...}}`` dict.
 
         Returns:
-            Dict with choices, usage, ``cost_usd``, ``currency`` and ``billing``.
-            Billed on real token counts at the provider's own per-direction rate,
-            so ``billing["cost_usd"]`` scales with the length of the answer --
-            fractions of a cent for a short reply. ``billing["legs"]`` splits it
-            into input and output. ``billing["basis"]`` is ``"tokens"`` when the
-            charge came from the model's own usage figures, or
-            ``"flat_fallback"`` when the provider omitted them and one 1K output
-            block was charged instead. There is no ``credits_used``.
-
-        Raises:
-            ValueError: If ``stream=True``. /v1/ai/chat/completions accepts the
-                flag for OpenAI compatibility and then ignores it, returning one
-                complete JSON body. ChatStream finds no SSE frames in that body,
-                so it yields zero chunks and raises nothing -- an empty result
-                for a request that was still billed. Failing before the call
-                keeps it free.
+            Dict with choices, usage, ``cost_usd``, ``currency`` and ``billing``
+            (plus optional ``served_model``, ``requested_model`` and
+            ``model_switch``), or a ChatStream when ``stream=True``. Billed on
+            real token counts, so the cost scales with the length of the answer.
         """
-        if stream:
-            raise ValueError(
-                "chat(stream=True) is not supported: /v1/ai/chat/completions never "
-                "streams, so the iterator would yield nothing while the request is "
-                "still billed. Use POST /v1/ai/agent/stream for token-by-token "
-                "output -- see https://docs.fotohub.app/guides/streaming"
-            )
-
         payload: dict[str, Any] = {
             "messages": messages,
             "model": model,
             "temperature": temperature,
             "max_tokens": max_tokens,
-            "stream": False,
+            "stream": stream,
         }
+        if tools is not None:
+            payload["tools"] = tools
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
+
+        if stream:
+            response = self._request(
+                "POST", "/v1/ai/chat/completions", json_data=payload, stream=True
+            )
+            return ChatStream(response)
 
         response = self._request("POST", "/v1/ai/chat/completions", json_data=payload)
         return response.json()
@@ -1581,11 +1589,11 @@ class FotoHub(_BaseClient):
         max_tokens: int = 4096,
         system: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Send a chat request to a premium Claude (Anthropic) model.
+        """Send a chat request to a premium chat model (path kept for compatibility).
 
         Args:
             messages: List of message dicts with ``role`` and ``content``.
-            model: Claude model ID (default: claude-sonnet-4.6).
+            model: Chat model ID (default: gpt-5.6-terra), e.g. gpt-5.6-sol.
             temperature: Sampling temperature (0-1).
             max_tokens: Maximum tokens in the response.
             system: System prompt (prepended to conversation).
@@ -3633,9 +3641,12 @@ class AsyncFotoHub(_BaseClient):
         for attempt in range(self.max_retries):
             try:
                 if stream:
-                    response = await self._client.stream(
-                        method, path, json=json_data, params=params
-                    ).__aenter__()
+                    response = await self._client.send(
+                        self._client.build_request(
+                            method, path, json=json_data, params=params
+                        ),
+                        stream=True,
+                    )
                 else:
                     response = await self._client.request(
                         method, path, json=json_data, params=params,
@@ -3644,6 +3655,9 @@ class AsyncFotoHub(_BaseClient):
 
                 if response.status_code < 400:
                     return response
+
+                if stream:
+                    await response.aread()
 
                 if self._should_retry(
                     response, idempotent=idem_key is not None,
@@ -4342,52 +4356,53 @@ class AsyncFotoHub(_BaseClient):
         temperature: float = 0.7,
         max_tokens: int = 2048,
         stream: bool = False,
+        tools: Optional[list[dict[str, Any]]] = None,
+        tool_choice: Optional[Union[str, dict[str, Any]]] = None,
     ) -> Union[dict[str, Any], AsyncChatStream]:
         """Send a chat completion request (OpenAI-compatible).
 
         Args:
             messages: List of message dicts with ``role`` and ``content``.
-            model: LLM model (default: gemini-flash). Only ``gemini-flash``,
-                ``gemini-pro``, ``gpt-4o`` and ``claude-sonnet`` are accepted;
-                anything else is rejected with 400 rather than silently
-                substituted.
+            model: LLM model (default: ``gpt-5.6-luna``). Current models are
+                ``gpt-5.6-sol`` (most capable), ``gpt-5.6-terra`` (balanced),
+                ``gpt-5.6-luna`` (fast, cheapest), ``gpt-5.4`` and
+                ``gpt-5.4-mini``. ``GET /v1/models`` is the live list. Retired
+                ids such as ``claude-*`` and ``nova-*`` are rejected with 400
+                ``model_not_available``; ``gpt-4o`` is served as ``gpt-5.4``.
             temperature: Sampling temperature (0-2, default: 0.7).
             max_tokens: Maximum tokens in the response.
-            stream: Not supported -- see Raises.
+            stream: When True, return a AsyncChatStream over OpenAI-compatible
+                ``chat.completion.chunk`` SSE frames (a final usage chunk
+                precedes ``[DONE]``).
+            tools: OpenAI-style tool definitions. When the model calls one,
+                ``choices[0].message.tool_calls`` is set and ``finish_reason``
+                is ``"tool_calls"``.
+            tool_choice: ``"auto"``, ``"none"``, ``"required"`` or a
+                ``{"type": "function", "function": {"name": ...}}`` dict.
 
         Returns:
-            Dict with choices, usage, ``cost_usd``, ``currency`` and ``billing``.
-            Billed on real token counts at the provider's own per-direction rate,
-            so ``billing["cost_usd"]`` scales with the length of the answer --
-            fractions of a cent for a short reply. ``billing["legs"]`` splits it
-            into input and output. ``billing["basis"]`` is ``"tokens"`` when the
-            charge came from the model's own usage figures, or
-            ``"flat_fallback"`` when the provider omitted them and one 1K output
-            block was charged instead. There is no ``credits_used``.
-
-        Raises:
-            ValueError: If ``stream=True``. /v1/ai/chat/completions accepts the
-                flag for OpenAI compatibility and then ignores it, returning one
-                complete JSON body. AsyncChatStream finds no SSE frames in that
-                body, so it yields zero chunks and raises nothing -- an empty
-                result for a request that was still billed. Failing before the
-                call keeps it free.
+            Dict with choices, usage, ``cost_usd``, ``currency`` and ``billing``
+            (plus optional ``served_model``, ``requested_model`` and
+            ``model_switch``), or a AsyncChatStream when ``stream=True``. Billed on
+            real token counts, so the cost scales with the length of the answer.
         """
-        if stream:
-            raise ValueError(
-                "chat(stream=True) is not supported: /v1/ai/chat/completions never "
-                "streams, so the iterator would yield nothing while the request is "
-                "still billed. Use POST /v1/ai/agent/stream for token-by-token "
-                "output -- see https://docs.fotohub.app/guides/streaming"
-            )
-
         payload: dict[str, Any] = {
             "messages": messages,
             "model": model,
             "temperature": temperature,
             "max_tokens": max_tokens,
-            "stream": False,
+            "stream": stream,
         }
+        if tools is not None:
+            payload["tools"] = tools
+        if tool_choice is not None:
+            payload["tool_choice"] = tool_choice
+
+        if stream:
+            response = await self._request(
+                "POST", "/v1/ai/chat/completions", json_data=payload, stream=True
+            )
+            return AsyncChatStream(response)
 
         response = await self._request("POST", "/v1/ai/chat/completions", json_data=payload)
         return response.json()
@@ -4401,11 +4416,11 @@ class AsyncFotoHub(_BaseClient):
         max_tokens: int = 4096,
         system: Optional[str] = None,
     ) -> dict[str, Any]:
-        """Send a chat request to a premium Claude (Anthropic) model.
+        """Send a chat request to a premium chat model (path kept for compatibility).
 
         Args:
             messages: List of message dicts with ``role`` and ``content``.
-            model: Claude model ID (default: claude-sonnet-4.6).
+            model: Chat model ID (default: gpt-5.6-terra), e.g. gpt-5.6-sol.
             temperature: Sampling temperature (0-1).
             max_tokens: Maximum tokens in the response.
             system: System prompt (prepended to conversation).
