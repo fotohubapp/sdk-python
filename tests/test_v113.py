@@ -52,8 +52,8 @@ def _retrying(rec):
 # ── version ────────────────────────────────────────────────────────────────────
 
 def test_version_is_1_13_0(client):
-    assert fotohub.__version__ == "1.13.0"
-    assert client._headers()["User-Agent"] == "fotohub-python/1.13.0"
+    assert fotohub.__version__ == "1.14.0"
+    assert client._headers()["User-Agent"] == "fotohub-python/1.14.0"
 
 
 # ── typed errors ───────────────────────────────────────────────────────────────
