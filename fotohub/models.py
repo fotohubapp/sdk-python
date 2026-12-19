@@ -213,24 +213,61 @@ class GabrielResponse(BaseModel):
 
 
 class UsageRecord(BaseModel):
-    """A single usage record."""
+    """One day of ``GET /v1/usage`` (an entry of ``daily``)."""
 
     date: str = Field(description="Date (YYYY-MM-DD)")
-    category: str = Field(description="Usage category (image, video, chat, etc.)")
-    credits_used: float = Field(default=0)
-    request_count: int = Field(default=0)
+    requests: int = Field(default=0)
+    totalTokens: int = Field(default=0)
+    costUsd: Optional[float] = Field(
+        default=None, description="USD charged that day; None = unknown, not zero"
+    )
+    credits: float = Field(default=0, description="Legacy credits, separate from money")
+    unknownCostEvents: int = Field(default=0)
+
+    model_config = {"extra": "allow"}
+
+
+class UsagePeriod(BaseModel):
+    """The fixed 30-day window of ``GET /v1/usage``."""
+
+    from_: Optional[str] = Field(default=None, alias="from")
+    to: Optional[str] = None
+    complete: bool = Field(
+        default=True, description="False: more events than scanned; totals are a lower bound"
+    )
+
+    model_config = {"extra": "allow", "populate_by_name": True}
+
+
+class UsageTotals(BaseModel):
+    """``totals`` of ``GET /v1/usage``. Money is USD only; unknown is None, never 0."""
+
+    totalRequests: int = 0
+    totalTokens: int = 0
+    requestTokens: int = 0
+    responseTokens: int = 0
+    unmeasuredTokenEvents: int = 0
+    currency: list[dict[str, Any]] = Field(default_factory=list)
+    costUsd: Optional[float] = None
+    costUsdEvents: int = 0
+    credits: float = 0
+    creditEvents: int = 0
+    unknownCostEvents: int = 0
 
     model_config = {"extra": "allow"}
 
 
 class UsageResponse(BaseModel):
-    """Response from the usage analytics endpoint."""
+    """Response of ``GET /v1/usage`` (last 30 days, no query parameters)."""
 
-    total_credits_used: float = Field(default=0)
-    period_start: Optional[str] = None
-    period_end: Optional[str] = None
-    records: list[UsageRecord] = Field(default_factory=list)
-    daily_breakdown: Optional[list[dict[str, Any]]] = None
+    subscription: Optional[dict[str, Any]] = None
+    keys: list[dict[str, Any]] = Field(default_factory=list)
+    period: Optional[UsagePeriod] = None
+    totals: UsageTotals = Field(default_factory=UsageTotals)
+    daily: list[UsageRecord] = Field(default_factory=list)
+    topEndpoints: list[dict[str, Any]] = Field(default_factory=list)
+    topModels: list[dict[str, Any]] = Field(default_factory=list)
+    latestEvents: list[dict[str, Any]] = Field(default_factory=list)
 
     model_config = {"extra": "allow"}
 

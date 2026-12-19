@@ -2692,13 +2692,23 @@ class FotoHub(_BaseClient):
         self._request("DELETE", f"/v1/console/webhooks/{webhook_id}")
 
     def test_webhook(self, webhook_id: str) -> dict[str, Any]:
-        """Send a test event to a webhook endpoint.
+        """Send one test event to this webhook endpoint only.
+
+        The delivery is marked ``"test": true`` (header ``X-FotoHub-Test: 1``)
+        and makes a single attempt.
 
         Args:
             webhook_id: The webhook identifier.
 
         Returns:
-            Dict with delivery status and response code.
+            ``{"success", "webhook_id", "message", "error_code", "delivery",
+            "timestamp"}``. ``success`` reflects this endpoint only;
+            ``error_code`` is ``None`` on success, otherwise one of
+            ``target_refused``, ``delivery_failed``, ``timeout``,
+            ``not_found_or_inactive``, ``dispatcher_error``,
+            ``result_unavailable``. ``delivery`` holds ``status`` (HTTP status
+            the endpoint returned, ``0`` = none), ``attempts``,
+            ``duration_ms`` and ``error``.
         """
         response = self._request("POST", f"/v1/console/webhooks/{webhook_id}/test")
         return response.json()
@@ -5300,13 +5310,23 @@ class AsyncFotoHub(_BaseClient):
         await self._request("DELETE", f"/v1/console/webhooks/{webhook_id}")
 
     async def test_webhook(self, webhook_id: str) -> dict[str, Any]:
-        """Send a test event to a webhook endpoint.
+        """Send one test event to this webhook endpoint only.
+
+        The delivery is marked ``"test": true`` (header ``X-FotoHub-Test: 1``)
+        and makes a single attempt.
 
         Args:
             webhook_id: The webhook identifier.
 
         Returns:
-            Dict with delivery status and response code.
+            ``{"success", "webhook_id", "message", "error_code", "delivery",
+            "timestamp"}``. ``success`` reflects this endpoint only;
+            ``error_code`` is ``None`` on success, otherwise one of
+            ``target_refused``, ``delivery_failed``, ``timeout``,
+            ``not_found_or_inactive``, ``dispatcher_error``,
+            ``result_unavailable``. ``delivery`` holds ``status`` (HTTP status
+            the endpoint returned, ``0`` = none), ``attempts``,
+            ``duration_ms`` and ``error``.
         """
         response = await self._request("POST", f"/v1/console/webhooks/{webhook_id}/test")
         return response.json()
