@@ -325,6 +325,79 @@ class PresignedUrlResponse(BaseModel):
     model_config = {"extra": "allow"}
 
 
+# --- Delivery to your own bucket (``output`` on generation calls) ---
+
+
+class _OutputTargetRequired(TypedDict):
+    #: The bucket's id (UUID) or its alias label (``acme`` for
+    #: ``acme.s3point.fotohub.app``). Resolved against your own account only.
+    bucket: str
+
+
+class OutputTarget(_OutputTargetRequired, total=False):
+    """The ``output`` argument of a generation method: which of your buckets the file goes to.
+
+    Passed through as the request body's ``output`` object. A bare string is
+    shorthand for ``{"bucket": "<string>"}``.
+    """
+
+    #: Path template for the object key, e.g. ``"renders/{model}/{YYYY}-{MM}/{job_id}.{ext}"``.
+    #: Ending in ``/`` makes it a prefix and the file's own name is appended.
+    #: Tokens: ``{model}`` ``{job_id}`` ``{user_id}`` ``{date}`` ``{YYYY}`` ``{MM}``
+    #: ``{DD}`` ``{HH}`` ``{mm}`` ``{ss}`` ``{name}`` ``{index}`` ``{ext}``.
+    #: An invalid template is ignored and the file lands at the default key.
+    prefix: str
+
+
+class Delivery(TypedDict, total=False):
+    """The ``delivery`` block of a generation result, present when the output was routed to a bucket.
+
+    Appears in the generation response (``status`` is always ``pending`` there: the
+    transfer runs in the background), in job status responses and in webhooks. Read the
+    final status with :meth:`fotohub.FotoHub.get_delivery`.
+    """
+
+    #: Delivery id, for ``GET /v1/deliveries/{id}``.
+    id: str
+    #: The generation's job id (also what is appended to a key with no unique part).
+    job_id: str
+    #: ``console_bucket`` (a bucket bought from FOTOhub) or ``external_s3`` (your own S3 destination).
+    kind: str
+    #: Which level chose the target: ``request`` (``output``), ``rule`` (a per-model rule on the
+    #: key) or ``key`` (the key's default destination).
+    routed_by: str
+    #: The destination row, when the target came from one. ``None`` for ``output``.
+    destination_id: Optional[str]
+    #: Bucket name (the name your S3 client uses, not the id).
+    bucket: Optional[str]
+    #: Region label of the bucket.
+    region: Optional[str]
+    #: The exact object keys being written, in the order of the result's files.
+    keys: list[str]
+    #: ``pending`` (transfer still running or being retried), ``delivered`` or ``failed``.
+    status: str
+    #: Set when ``status`` is ``failed``: ``bucket_unavailable``, ``bucket_quota_exceeded``,
+    #: ``object_exists``, ``object_too_large``, ``destination_access_denied``,
+    #: ``source_unavailable`` or ``destination_unavailable``.
+    error_code: Optional[str]
+    #: Human-readable reason, set when ``status`` is ``failed``.
+    error: Optional[str]
+    #: When ``failed``: whether the generation charge was returned to the wallet.
+    refunded: Optional[bool]
+    #: Delivery attempts made so far (up to 4 for transient errors).
+    attempts: int
+
+
+class DeliveryRecord(Delivery, total=False):
+    """What :meth:`fotohub.FotoHub.get_delivery` returns (``GET /v1/deliveries/{id}``)."""
+
+    created_at: str
+    updated_at: str
+    #: Fresh signed URLs of the generated files -- the copy that is always kept, also
+    #: when delivery failed.
+    result_urls: list[str]
+
+
 # --- Video timeline API (/v1/video/projects) ---
 #
 # Plain TypedDicts, not pydantic models: the timeline methods return the API's

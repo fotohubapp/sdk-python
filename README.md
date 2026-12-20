@@ -444,6 +444,47 @@ upload = api.post(
 # PUT your bytes to upload["url"]
 ```
 
+### Deliver a generation to your own bucket
+
+Every generation method that produces a file (`generate_image`, `generate_ida_q`,
+`generate_ida_q2`, `edit_image`, `generate_video`, `generate_seedance`, `generate_music`,
+`generate_sfx`, `generate_speech`, `tryon`, sync and async) takes `output=`. The file is
+then also written to one of your S3-compatible FOTOhub buckets:
+
+```python
+result = client.generate_image(
+    "Product shot of a ceramic mug on oak, soft daylight",
+    model="seedream-5-0-260128",
+    output={"bucket": "acme", "prefix": "renders/{model}/{YYYY}-{MM}/{job_id}.{ext}"},
+)
+
+print(result["images"][0])          # the usual signed result URL, still valid
+delivery = result.get("delivery")   # fotohub.Delivery
+print(delivery["keys"], delivery["status"])   # exact object keys; "pending" at first
+```
+
+- `bucket` is the bucket id (UUID) or its alias label; only your own buckets resolve.
+  `output="acme"` is shorthand for `{"bucket": "acme"}`.
+- `prefix` is a path template (`{model}` `{job_id}` `{user_id}` `{date}` `{YYYY}` `{MM}`
+  `{DD}` `{HH}` `{mm}` `{ss}` `{name}` `{index}` `{ext}`); ending it in `/` appends the
+  file's own name. A key with no unique part gets the job id appended before the
+  extension instead of colliding with an earlier file.
+- Content type and the `model` / `job_id` object metadata are set by FOTOhub.
+- An `output` without a bucket raises `ValueError` before anything is sent: the API would
+  otherwise ignore it and keep the file only in FOTOhub storage.
+- Delivery runs after the response (so the response says `"pending"`) and is retried up
+  to 4 times. Read the final status with `client.get_delivery(delivery["id"])`
+  (`pending` / `delivered` / `failed`). If it fails, `error_code` says why, the
+  generation charge is refunded (`refunded: True`), the file stays available at the
+  result URL (and `result_urls`), and a `delivery.failed` webhook is sent. See the
+  [delivery guide](https://docs.fotohub.app/guides/bucket-delivery).
+
+```python
+d = client.get_delivery(result["delivery"]["id"])
+if d["status"] == "failed":
+    print(d["error_code"], d["refunded"], d["result_urls"])
+```
+
 ### Translation
 
 ```python
@@ -853,6 +894,20 @@ mypy fotohub/
 Please ensure all tests pass and type checks are clean before submitting a pull request.
 
 ## Changelog
+
+### 1.14.2 (December 2026)
+
+- `output=` on every generation method whose endpoint accepts it (`generate_image`,
+  `generate_ida_q`, `generate_ida_q2`, `edit_image`, `generate_video`,
+  `generate_seedance`, `generate_music`, `generate_sfx`, `generate_speech`, `tryon`;
+  sync and async): deliver the file to one of your S3-compatible buckets. Typed as
+  `fotohub.OutputTarget`; an `output` without a bucket raises `ValueError` before any
+  request.
+- `fotohub.Delivery` types the `delivery` block of a result (`kind`, `routed_by`,
+  `bucket`, `region`, `keys`, `status`, `error_code`, `refunded`, `attempts`, ...).
+  `generate_ida_q` and `generate_ida_q2` now pass it through from the completing poll.
+- `get_delivery(delivery_id)` (sync and async): the final delivery status from
+  `GET /v1/deliveries/{id}`, typed as `fotohub.DeliveryRecord`.
 
 ### 1.13.0 (October 2026)
 

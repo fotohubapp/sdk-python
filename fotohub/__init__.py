@@ -41,9 +41,10 @@ from .exceptions import (
     VideoJobFailedError,
     VideoJobTimeoutError,
 )
+from .models import Delivery, DeliveryRecord, OutputTarget
 from .streaming import AsyncChatStream, ChatStream
 
-__version__ = "1.14.1"
+__version__ = "1.14.2"
 
 __all__ = [
     # Clients
@@ -73,6 +74,10 @@ __all__ = [
     "PriceChangedError",
     "UrlBlockedError",
     "PricingNotConfiguredError",
+    # Delivery to your own bucket (`output=` on generation methods)
+    "OutputTarget",
+    "Delivery",
+    "DeliveryRecord",
     # Streaming
     "ChatStream",
     "AsyncChatStream",

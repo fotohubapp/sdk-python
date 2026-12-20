@@ -33,6 +33,7 @@ from .exceptions import (
 from .aiwave import attach as _attach_aiwave
 from .media_jobs import attach as _attach_media_jobs
 from .aiwave import wait_failure as _aiw_failure
+from .models import OutputTarget
 from .streaming import AsyncChatStream, ChatStream
 
 DEFAULT_BASE_URL = "https://apis.fotohub.app"
@@ -50,7 +51,7 @@ DEFAULT_PREMIUM_CHAT_MODEL = DEFAULT_CLAUDE_MODEL
 DEFAULT_BEDROCK_MODEL = DEFAULT_CLAUDE_MODEL
 DEFAULT_MUSIC_MODEL = "minimax"
 DEFAULT_SPEECH_MODEL = "google"
-SDK_VERSION = "1.14.1"
+SDK_VERSION = "1.14.2"
 
 #: Header the API reads to de-duplicate a retried charged request. The SDK sends
 #: one automatically on every guarded POST — see `_idempotency_key_for`.
@@ -310,6 +311,8 @@ def _ida_q2_result(job: dict[str, Any], status: dict[str, Any], job_id: str) -> 
     }
     if status.get("result") is not None:
         out["result"] = status["result"]
+    if status.get("delivery"):
+        out["delivery"] = status["delivery"]
     return out
 
 
@@ -320,6 +323,44 @@ def _ida_q2_failure(status: dict[str, Any], job_id: str) -> FotoHubError:
         code=status.get("error_code") or None,
         response_body=status,
     )
+
+
+def _put_output(payload: dict[str, Any], output: Any) -> None:
+    """Add the request body's ``output`` object (delivery to one of your buckets).
+
+    Refused here, before anything is sent or charged, when it names no bucket: the
+    API does not reject an ``output`` it cannot use -- it stores the file in FOTOhub
+    storage as if ``output`` were absent -- so a typo would otherwise cost a paid
+    generation that never reaches the bucket. Unknown keys pass through untouched.
+    """
+    if output is None:
+        return
+    if isinstance(output, str):
+        output = {"bucket": output}
+    if not isinstance(output, dict):
+        raise ValueError("output must be a dict like {'bucket': '<id or alias>', 'prefix': '...'} or a bucket string")
+    bucket = output.get("bucket")
+    if not isinstance(bucket, str) or not bucket.strip():
+        raise ValueError("output['bucket'] must be a bucket id or alias")
+    prefix = output.get("prefix")
+    if prefix is not None and not isinstance(prefix, str):
+        raise ValueError("output['prefix'] must be a string path template")
+    body = {k: v for k, v in output.items() if v is not None}
+    body["bucket"] = bucket.strip()
+    payload["output"] = body
+
+
+def _delivery_path(delivery_id: str) -> str:
+    """``/v1/deliveries/{id}``, refusing an id that would address another route."""
+    if not isinstance(delivery_id, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", delivery_id.strip()):
+        raise ValueError("delivery_id must be the `delivery.id` of a generation result")
+    return f"/v1/deliveries/{delivery_id.strip()}"
+
+
+def _unwrap_delivery(body: Any) -> dict[str, Any]:
+    if isinstance(body, dict) and isinstance(body.get("delivery"), dict):
+        return body["delivery"]
+    return body
 
 
 def _camel(name: str) -> str:
@@ -813,6 +854,7 @@ class FotoHub(_BaseClient):
         negative_prompt: Optional[str] = None,
         style: Optional[str] = None,
         seed: Optional[int] = None,
+        output: Optional[Union[OutputTarget, str]] = None,
     ) -> dict[str, Any]:
         """Generate images from a text prompt.
 
@@ -832,6 +874,11 @@ class FotoHub(_BaseClient):
             negative_prompt: Things to avoid in the image.
             style: Style preset (e.g. "photographic", "cinematic", "anime").
             seed: Random seed for reproducibility.
+            output: Also deliver the file to one of your S3-compatible buckets:
+                ``{"bucket": "<bucket id or alias>", "prefix": "<path template>"}``,
+                or just the bucket as a string. The result then carries a
+                ``delivery`` block (:class:`fotohub.Delivery`); the result URL keeps
+                working either way. See https://docs.fotohub.app/guides/bucket-delivery
 
         Returns:
             Dict with ``images`` (list of URLs), ``model``, ``cost_usd``,
@@ -860,6 +907,7 @@ class FotoHub(_BaseClient):
         if seed is not None:
             payload["seed"] = seed
 
+        _put_output(payload, output)
         response = self._request("POST", "/v1/ai/generate/image", json_data=payload)
         return response.json()
 
@@ -873,6 +921,7 @@ class FotoHub(_BaseClient):
         seed: Optional[int] = None,
         poll_interval: float = 3.0,
         timeout: float = 300.0,
+        output: Optional[Union[OutputTarget, str]] = None,
     ) -> dict[str, Any]:
         """Generate an image with IDA Q 1.0, FOTOhub's proprietary image model.
 
@@ -900,6 +949,11 @@ class FotoHub(_BaseClient):
                 default 3s costs 20 of those a minute, so raise this for a 2K
                 render or two concurrent jobs will throttle each other.
             timeout: Maximum seconds to wait for completion before raising.
+            output: Also deliver the file to one of your S3-compatible buckets:
+                ``{"bucket": "<bucket id or alias>", "prefix": "<path template>"}``,
+                or just the bucket as a string. The result then carries a
+                ``delivery`` block (:class:`fotohub.Delivery`); the result URL keeps
+                working either way. See https://docs.fotohub.app/guides/bucket-delivery
 
         Returns:
             Dict with ``images`` (list of URLs), ``model``, ``job_id``,
@@ -924,6 +978,7 @@ class FotoHub(_BaseClient):
         if seed is not None:
             payload["seed"] = seed
 
+        _put_output(payload, output)
         submit_response = self._request("POST", "/v1/ai/generate/image", json_data=payload)
         job = submit_response.json()
         job_id = job["job_id"]
@@ -946,6 +1001,8 @@ class FotoHub(_BaseClient):
                     "billing": job.get("billing"),
                     "images": status.get("images", []),
                     "metadata": status.get("metadata"),
+                    # Where the file was sent, when `output` (or a key rule) routed it.
+                    **({"delivery": status["delivery"]} if status.get("delivery") else {}),
                 }
             if status["status"] == "failed":
                 raise FotoHubError(status.get("error", "IDA Q 1.0 generation failed"))
@@ -969,6 +1026,7 @@ class FotoHub(_BaseClient):
         job_id: Optional[str] = None,
         poll_interval: float = 5.0,
         timeout: float = 900.0,
+        output: Optional[Union[OutputTarget, str]] = None,
     ) -> dict[str, Any]:
         """Generate images with IDA Q Image 2, FOTOhub's proprietary image model, and wait.
 
@@ -995,6 +1053,11 @@ class FotoHub(_BaseClient):
                 same id returns the queued job and is never charged twice. Minted when omitted.
             poll_interval: Seconds between status checks.
             timeout: Maximum seconds to wait; the job keeps running when it is exceeded.
+            output: Also deliver the file to one of your S3-compatible buckets:
+                ``{"bucket": "<bucket id or alias>", "prefix": "<path template>"}``,
+                or just the bucket as a string. The result then carries a
+                ``delivery`` block (:class:`fotohub.Delivery`); the result URL keeps
+                working either way. See https://docs.fotohub.app/guides/bucket-delivery
 
         Returns:
             Dict with ``images``, ``model``, ``job_id``, ``cost_usd``, ``billing`` and, when the
@@ -1014,6 +1077,7 @@ class FotoHub(_BaseClient):
             num_images=num_images, transparent=transparent, seed=seed, style=style,
             palette=palette, layout=layout, job_id=job_id,
         )
+        _put_output(payload, output)
         job = self._request("POST", "/v1/ai/generate/image", json_data=payload).json()
         jid = str(job.get("job_id") or payload["job_id"])
 
@@ -1037,6 +1101,7 @@ class FotoHub(_BaseClient):
         mode: str = "inpaint",
         mask_url: Optional[str] = None,
         model: Optional[str] = None,
+        output: Optional[Union[OutputTarget, str]] = None,
     ) -> dict[str, Any]:
         """Edit an existing image using AI.
 
@@ -1046,6 +1111,11 @@ class FotoHub(_BaseClient):
             mode: Edit mode — "inpaint", "outpaint", "remove_bg", "upscale", "style_transfer".
             mask_url: URL of the mask image (required for inpaint/erase).
             model: Model override.
+            output: Also deliver the file to one of your S3-compatible buckets:
+                ``{"bucket": "<bucket id or alias>", "prefix": "<path template>"}``,
+                or just the bucket as a string. The result then carries a
+                ``delivery`` block (:class:`fotohub.Delivery`); the result URL keeps
+                working either way. See https://docs.fotohub.app/guides/bucket-delivery
 
         Returns:
             Dict with edited image URL and metadata.
@@ -1060,6 +1130,7 @@ class FotoHub(_BaseClient):
         if model is not None:
             payload["model"] = model
 
+        _put_output(payload, output)
         response = self._request("POST", "/v1/ai/edit/image", json_data=payload)
         return response.json()
 
@@ -1075,6 +1146,7 @@ class FotoHub(_BaseClient):
         mode: Optional[str] = None,
         poll_interval: float = 5.0,
         timeout: float = 900.0,
+        output: Optional[Union[OutputTarget, str]] = None,
     ) -> dict[str, Any]:
         """Generate a video, waiting for the finished file.
 
@@ -1102,6 +1174,11 @@ class FotoHub(_BaseClient):
             poll_interval: Seconds between polls, for the models that queue.
             timeout: How long to keep polling before giving up. The job itself
                 is unaffected and may still finish.
+            output: Also deliver the file to one of your S3-compatible buckets:
+                ``{"bucket": "<bucket id or alias>", "prefix": "<path template>"}``,
+                or just the bucket as a string. The result then carries a
+                ``delivery`` block (:class:`fotohub.Delivery`); the result URL keeps
+                working either way. See https://docs.fotohub.app/guides/bucket-delivery
 
         Returns:
             Dict with model, video_url, job_id, status, duration, ``cost_usd``
@@ -1127,6 +1204,7 @@ class FotoHub(_BaseClient):
         if mode is not None:
             payload["mode"] = mode
 
+        _put_output(payload, output)
         result = self._request(
             "POST", "/v1/ai/generate/video", json_data=payload
         ).json()
@@ -1193,6 +1271,7 @@ class FotoHub(_BaseClient):
         smart_duration: bool = False,
         poll_interval: float = 10.0,
         timeout: float = 1800.0,
+        output: Optional[Union[OutputTarget, str]] = None,
     ) -> dict[str, Any]:
         """Generate a video with a Seedance model, waiting for the result.
 
@@ -1250,6 +1329,11 @@ class FotoHub(_BaseClient):
             poll_interval: Seconds between status checks.
             timeout: Maximum seconds to wait before raising. A 30s 720p render
                 takes ~4 minutes; the default allows for a queue.
+            output: Also deliver the file to one of your S3-compatible buckets:
+                ``{"bucket": "<bucket id or alias>", "prefix": "<path template>"}``,
+                or just the bucket as a string. The result then carries a
+                ``delivery`` block (:class:`fotohub.Delivery`); the result URL keeps
+                working either way. See https://docs.fotohub.app/guides/bucket-delivery
 
         Returns:
             The finished job dict — ``video_url``, ``thumbnail_url``, ``status``,
@@ -1274,6 +1358,7 @@ class FotoHub(_BaseClient):
             smart_duration=smart_duration,
         )
 
+        _put_output(payload, output)
         submit = self._request(
             "POST", "/v1/ai/generate/video", json_data=payload
         ).json()
@@ -1407,6 +1492,7 @@ class FotoHub(_BaseClient):
         mood: Optional[str] = None,
         tempo: int = 120,
         instrumental: bool = True,
+        output: Optional[Union[OutputTarget, str]] = None,
     ) -> dict[str, Any]:
         """Generate music from a text description.
 
@@ -1418,6 +1504,11 @@ class FotoHub(_BaseClient):
             mood: Mood hint (e.g. "happy", "melancholic", "energetic").
             tempo: BPM (40-240, default: 120).
             instrumental: Whether to generate instrumental-only (default: True).
+            output: Also deliver the file to one of your S3-compatible buckets:
+                ``{"bucket": "<bucket id or alias>", "prefix": "<path template>"}``,
+                or just the bucket as a string. The result then carries a
+                ``delivery`` block (:class:`fotohub.Delivery`); the result URL keeps
+                working either way. See https://docs.fotohub.app/guides/bucket-delivery
 
         Returns:
             Dict with ``audio_url``, ``duration``, ``cost_usd``, ``currency`` and
@@ -1435,6 +1526,7 @@ class FotoHub(_BaseClient):
         if mood is not None:
             payload["mood"] = mood
 
+        _put_output(payload, output)
         response = self._request("POST", "/v1/ai/generate/music", json_data=payload)
         return response.json()
 
@@ -1443,12 +1535,18 @@ class FotoHub(_BaseClient):
         prompt: str,
         *,
         duration: int = 5,
+        output: Optional[Union[OutputTarget, str]] = None,
     ) -> dict[str, Any]:
         """Generate a short sound effect.
 
         Args:
             prompt: Description of the sound effect.
             duration: Duration in seconds (1-30, default: 5).
+            output: Also deliver the file to one of your S3-compatible buckets:
+                ``{"bucket": "<bucket id or alias>", "prefix": "<path template>"}``,
+                or just the bucket as a string. The result then carries a
+                ``delivery`` block (:class:`fotohub.Delivery`); the result URL keeps
+                working either way. See https://docs.fotohub.app/guides/bucket-delivery
 
         Returns:
             Dict with audio URL and metadata.
@@ -1458,6 +1556,7 @@ class FotoHub(_BaseClient):
             "duration": duration,
         }
 
+        _put_output(payload, output)
         response = self._request("POST", "/v1/ai/generate/sfx", json_data=payload)
         return response.json()
 
@@ -1470,6 +1569,7 @@ class FotoHub(_BaseClient):
         language: str = "pl",
         speed: float = 1.0,
         pitch: int = 0,
+        output: Optional[Union[OutputTarget, str]] = None,
     ) -> dict[str, Any]:
         """Generate speech audio from text (TTS).
 
@@ -1480,6 +1580,11 @@ class FotoHub(_BaseClient):
             language: Language code (default: "pl").
             speed: Speech speed multiplier (0.5-2.0, default: 1.0).
             pitch: Pitch adjustment in semitones (-10 to 10, default: 0).
+            output: Also deliver the file to one of your S3-compatible buckets:
+                ``{"bucket": "<bucket id or alias>", "prefix": "<path template>"}``,
+                or just the bucket as a string. The result then carries a
+                ``delivery`` block (:class:`fotohub.Delivery`); the result URL keeps
+                working either way. See https://docs.fotohub.app/guides/bucket-delivery
 
         Returns:
             Dict with ``audio_url``, ``characters_processed``, ``cost_usd``,
@@ -1495,6 +1600,7 @@ class FotoHub(_BaseClient):
         if voice_id is not None:
             payload["voice_id"] = voice_id
 
+        _put_output(payload, output)
         response = self._request("POST", "/v1/ai/generate/speech", json_data=payload)
         return response.json()
 
@@ -2328,6 +2434,7 @@ class FotoHub(_BaseClient):
         garments: Optional[list[dict[str, Any]]] = None,
         num_images: int = 1,
         seed: Optional[int] = None,
+        output: Optional[Union[OutputTarget, str]] = None,
     ) -> dict[str, Any]:
         """Dress a person photo in a garment.
 
@@ -2352,6 +2459,11 @@ class FotoHub(_BaseClient):
                 applied first.
             num_images: Renders to produce, 1-4. Ignored for an outfit.
             seed: Fixed seed for reproducible output.
+            output: Also deliver the file to one of your S3-compatible buckets:
+                ``{"bucket": "<bucket id or alias>", "prefix": "<path template>"}``,
+                or just the bucket as a string. The result then carries a
+                ``delivery`` block (:class:`fotohub.Delivery`); the result URL keeps
+                working either way. See https://docs.fotohub.app/guides/bucket-delivery
 
         Returns:
             Dict with job_id, status, category, ``cost_usd``, ``currency``,
@@ -2377,8 +2489,30 @@ class FotoHub(_BaseClient):
         if seed is not None:
             payload["seed"] = seed
 
+        _put_output(payload, output)
         response = self._request("POST", "/v1/ai/tryon", json_data=payload)
         return response.json()
+
+    def get_delivery(self, delivery_id: str) -> dict[str, Any]:
+        """Read the final status of a delivery to your bucket (``GET /v1/deliveries/{id}``).
+
+        The generation response always says ``delivery.status == "pending"``, because the
+        transfer runs in the background and is retried (up to 4 attempts). This returns
+        the current state: ``pending``, ``delivered`` or ``failed``. A failed delivery
+        carries ``error_code`` and ``refunded`` (the generation charge is returned), and the
+        files stay available at ``result_urls``.
+
+        Args:
+            delivery_id: ``delivery["id"]`` from a generation result.
+
+        Returns:
+            :class:`fotohub.DeliveryRecord` -- the ``delivery`` object of the response.
+
+        Raises:
+            ValueError: ``delivery_id`` is empty or malformed. Nothing is sent.
+            FotoHubError: 404 for an unknown id or another account's delivery.
+        """
+        return _unwrap_delivery(self._request("GET", _delivery_path(delivery_id)).json())
 
     def get_tryon_status(self, job_id: str) -> dict[str, Any]:
         """Check the status of a try-on job.
@@ -3714,6 +3848,7 @@ class AsyncFotoHub(_BaseClient):
         negative_prompt: Optional[str] = None,
         style: Optional[str] = None,
         seed: Optional[int] = None,
+        output: Optional[Union[OutputTarget, str]] = None,
     ) -> dict[str, Any]:
         """Generate images from a text prompt.
 
@@ -3734,6 +3869,11 @@ class AsyncFotoHub(_BaseClient):
             negative_prompt: Things to avoid in the image.
             style: Style preset (e.g. "photographic", "cinematic", "anime").
             seed: Random seed for reproducibility.
+            output: Also deliver the file to one of your S3-compatible buckets:
+                ``{"bucket": "<bucket id or alias>", "prefix": "<path template>"}``,
+                or just the bucket as a string. The result then carries a
+                ``delivery`` block (:class:`fotohub.Delivery`); the result URL keeps
+                working either way. See https://docs.fotohub.app/guides/bucket-delivery
 
         Returns:
             Dict with ``images`` (list of URLs), ``model``, ``cost_usd``,
@@ -3762,6 +3902,7 @@ class AsyncFotoHub(_BaseClient):
         if seed is not None:
             payload["seed"] = seed
 
+        _put_output(payload, output)
         response = await self._request("POST", "/v1/ai/generate/image", json_data=payload)
         return response.json()
 
@@ -3775,6 +3916,7 @@ class AsyncFotoHub(_BaseClient):
         seed: Optional[int] = None,
         poll_interval: float = 3.0,
         timeout: float = 300.0,
+        output: Optional[Union[OutputTarget, str]] = None,
     ) -> dict[str, Any]:
         """Generate an image with IDA Q 1.0, FOTOhub's proprietary image model.
 
@@ -3802,6 +3944,11 @@ class AsyncFotoHub(_BaseClient):
                 default 3s costs 20 of those a minute, so raise this for a 2K
                 render or two concurrent jobs will throttle each other.
             timeout: Maximum seconds to wait for completion before raising.
+            output: Also deliver the file to one of your S3-compatible buckets:
+                ``{"bucket": "<bucket id or alias>", "prefix": "<path template>"}``,
+                or just the bucket as a string. The result then carries a
+                ``delivery`` block (:class:`fotohub.Delivery`); the result URL keeps
+                working either way. See https://docs.fotohub.app/guides/bucket-delivery
 
         Returns:
             Dict with ``images`` (list of URLs), ``model``, ``job_id``,
@@ -3828,6 +3975,7 @@ class AsyncFotoHub(_BaseClient):
         if seed is not None:
             payload["seed"] = seed
 
+        _put_output(payload, output)
         submit_response = await self._request("POST", "/v1/ai/generate/image", json_data=payload)
         job = submit_response.json()
         job_id = job["job_id"]
@@ -3849,6 +3997,8 @@ class AsyncFotoHub(_BaseClient):
                     "billing": job.get("billing"),
                     "images": status.get("images", []),
                     "metadata": status.get("metadata"),
+                    # Where the file was sent, when `output` (or a key rule) routed it.
+                    **({"delivery": status["delivery"]} if status.get("delivery") else {}),
                 }
             if status["status"] == "failed":
                 raise FotoHubError(status.get("error", "IDA Q 1.0 generation failed"))
@@ -3872,6 +4022,7 @@ class AsyncFotoHub(_BaseClient):
         job_id: Optional[str] = None,
         poll_interval: float = 5.0,
         timeout: float = 900.0,
+        output: Optional[Union[OutputTarget, str]] = None,
     ) -> dict[str, Any]:
         """Generate images with IDA Q Image 2, FOTOhub's proprietary image model, and wait.
 
@@ -3898,6 +4049,11 @@ class AsyncFotoHub(_BaseClient):
                 same id returns the queued job and is never charged twice. Minted when omitted.
             poll_interval: Seconds between status checks.
             timeout: Maximum seconds to wait; the job keeps running when it is exceeded.
+            output: Also deliver the file to one of your S3-compatible buckets:
+                ``{"bucket": "<bucket id or alias>", "prefix": "<path template>"}``,
+                or just the bucket as a string. The result then carries a
+                ``delivery`` block (:class:`fotohub.Delivery`); the result URL keeps
+                working either way. See https://docs.fotohub.app/guides/bucket-delivery
 
         Returns:
             Dict with ``images``, ``model``, ``job_id``, ``cost_usd``, ``billing`` and, when the
@@ -3917,6 +4073,7 @@ class AsyncFotoHub(_BaseClient):
             num_images=num_images, transparent=transparent, seed=seed, style=style,
             palette=palette, layout=layout, job_id=job_id,
         )
+        _put_output(payload, output)
         job = (await self._request("POST", "/v1/ai/generate/image", json_data=payload)).json()
         jid = str(job.get("job_id") or payload["job_id"])
 
@@ -3940,6 +4097,7 @@ class AsyncFotoHub(_BaseClient):
         mode: str = "inpaint",
         mask_url: Optional[str] = None,
         model: Optional[str] = None,
+        output: Optional[Union[OutputTarget, str]] = None,
         **kwargs: Any,
     ) -> dict[str, Any]:
         """Edit an existing image using AI.
@@ -3951,6 +4109,11 @@ class AsyncFotoHub(_BaseClient):
                 "style_transfer".
             mask_url: URL of the mask image (required for inpaint/erase).
             model: Model override.
+            output: Also deliver the file to one of your S3-compatible buckets:
+                ``{"bucket": "<bucket id or alias>", "prefix": "<path template>"}``,
+                or just the bucket as a string. The result then carries a
+                ``delivery`` block (:class:`fotohub.Delivery`); the result URL keeps
+                working either way. See https://docs.fotohub.app/guides/bucket-delivery
             **kwargs: Additional parameters.
 
         Returns:
@@ -3967,6 +4130,7 @@ class AsyncFotoHub(_BaseClient):
             payload["model"] = model
         payload.update(kwargs)
 
+        _put_output(payload, output)
         response = await self._request("POST", "/v1/ai/edit/image", json_data=payload)
         return response.json()
 
@@ -3982,6 +4146,7 @@ class AsyncFotoHub(_BaseClient):
         mode: Optional[str] = None,
         poll_interval: float = 5.0,
         timeout: float = 900.0,
+        output: Optional[Union[OutputTarget, str]] = None,
     ) -> dict[str, Any]:
         """Generate a video, awaiting the finished file.
 
@@ -4009,6 +4174,11 @@ class AsyncFotoHub(_BaseClient):
             poll_interval: Seconds between polls, for the models that queue.
             timeout: How long to keep polling before giving up. The job itself
                 is unaffected and may still finish.
+            output: Also deliver the file to one of your S3-compatible buckets:
+                ``{"bucket": "<bucket id or alias>", "prefix": "<path template>"}``,
+                or just the bucket as a string. The result then carries a
+                ``delivery`` block (:class:`fotohub.Delivery`); the result URL keeps
+                working either way. See https://docs.fotohub.app/guides/bucket-delivery
 
         Returns:
             Dict with model, video_url, job_id, status, duration, ``cost_usd``
@@ -4034,6 +4204,7 @@ class AsyncFotoHub(_BaseClient):
         if mode is not None:
             payload["mode"] = mode
 
+        _put_output(payload, output)
         response = await self._request("POST", "/v1/ai/generate/video", json_data=payload)
         result = response.json()
 
@@ -4100,6 +4271,7 @@ class AsyncFotoHub(_BaseClient):
         smart_duration: bool = False,
         poll_interval: float = 10.0,
         timeout: float = 1800.0,
+        output: Optional[Union[OutputTarget, str]] = None,
     ) -> dict[str, Any]:
         """Generate a video with a Seedance model, waiting for the result.
 
@@ -4133,6 +4305,7 @@ class AsyncFotoHub(_BaseClient):
             smart_duration=smart_duration,
         )
 
+        _put_output(payload, output)
         submit_response = await self._request(
             "POST", "/v1/ai/generate/video", json_data=payload
         )
@@ -4244,6 +4417,7 @@ class AsyncFotoHub(_BaseClient):
         mood: Optional[str] = None,
         tempo: int = 120,
         instrumental: bool = True,
+        output: Optional[Union[OutputTarget, str]] = None,
     ) -> dict[str, Any]:
         """Generate music from a text description.
 
@@ -4255,6 +4429,11 @@ class AsyncFotoHub(_BaseClient):
             mood: Mood hint (e.g. "happy", "melancholic", "energetic").
             tempo: BPM (40-240, default: 120).
             instrumental: Whether to generate instrumental-only (default: True).
+            output: Also deliver the file to one of your S3-compatible buckets:
+                ``{"bucket": "<bucket id or alias>", "prefix": "<path template>"}``,
+                or just the bucket as a string. The result then carries a
+                ``delivery`` block (:class:`fotohub.Delivery`); the result URL keeps
+                working either way. See https://docs.fotohub.app/guides/bucket-delivery
 
         Returns:
             Dict with ``audio_url``, ``duration``, ``cost_usd``, ``currency`` and
@@ -4272,6 +4451,7 @@ class AsyncFotoHub(_BaseClient):
         if mood is not None:
             payload["mood"] = mood
 
+        _put_output(payload, output)
         response = await self._request("POST", "/v1/ai/generate/music", json_data=payload)
         return response.json()
 
@@ -4280,12 +4460,18 @@ class AsyncFotoHub(_BaseClient):
         prompt: str,
         *,
         duration: int = 5,
+        output: Optional[Union[OutputTarget, str]] = None,
     ) -> dict[str, Any]:
         """Generate a short sound effect.
 
         Args:
             prompt: Description of the sound effect.
             duration: Duration in seconds (1-30, default: 5).
+            output: Also deliver the file to one of your S3-compatible buckets:
+                ``{"bucket": "<bucket id or alias>", "prefix": "<path template>"}``,
+                or just the bucket as a string. The result then carries a
+                ``delivery`` block (:class:`fotohub.Delivery`); the result URL keeps
+                working either way. See https://docs.fotohub.app/guides/bucket-delivery
 
         Returns:
             Dict with audio URL and metadata.
@@ -4295,6 +4481,7 @@ class AsyncFotoHub(_BaseClient):
             "duration": duration,
         }
 
+        _put_output(payload, output)
         response = await self._request("POST", "/v1/ai/generate/sfx", json_data=payload)
         return response.json()
 
@@ -4307,6 +4494,7 @@ class AsyncFotoHub(_BaseClient):
         language: str = "pl",
         speed: float = 1.0,
         pitch: int = 0,
+        output: Optional[Union[OutputTarget, str]] = None,
     ) -> dict[str, Any]:
         """Generate speech audio from text (TTS).
 
@@ -4317,6 +4505,11 @@ class AsyncFotoHub(_BaseClient):
             language: Language code (default: "pl").
             speed: Speech speed multiplier (0.5-2.0, default: 1.0).
             pitch: Pitch adjustment in semitones (-10 to 10, default: 0).
+            output: Also deliver the file to one of your S3-compatible buckets:
+                ``{"bucket": "<bucket id or alias>", "prefix": "<path template>"}``,
+                or just the bucket as a string. The result then carries a
+                ``delivery`` block (:class:`fotohub.Delivery`); the result URL keeps
+                working either way. See https://docs.fotohub.app/guides/bucket-delivery
 
         Returns:
             Dict with ``audio_url``, ``characters_processed``, ``cost_usd``,
@@ -4332,6 +4525,7 @@ class AsyncFotoHub(_BaseClient):
         if voice_id is not None:
             payload["voice_id"] = voice_id
 
+        _put_output(payload, output)
         response = await self._request("POST", "/v1/ai/generate/speech", json_data=payload)
         return response.json()
 
@@ -5079,6 +5273,7 @@ class AsyncFotoHub(_BaseClient):
         garments: Optional[list[dict[str, Any]]] = None,
         num_images: int = 1,
         seed: Optional[int] = None,
+        output: Optional[Union[OutputTarget, str]] = None,
     ) -> dict[str, Any]:
         """Dress a person photo in a garment. Pass `garments` (one top plus one
         bottom) for a chained outfit, billed as one render of two Vertex passes.
@@ -5104,8 +5299,30 @@ class AsyncFotoHub(_BaseClient):
         if seed is not None:
             payload["seed"] = seed
 
+        _put_output(payload, output)
         response = await self._request("POST", "/v1/ai/tryon", json_data=payload)
         return response.json()
+
+    async def get_delivery(self, delivery_id: str) -> dict[str, Any]:
+        """Async: read the final status of a delivery to your bucket (``GET /v1/deliveries/{id}``).
+
+        The generation response always says ``delivery.status == "pending"``, because the
+        transfer runs in the background and is retried (up to 4 attempts). This returns
+        the current state: ``pending``, ``delivered`` or ``failed``. A failed delivery
+        carries ``error_code`` and ``refunded`` (the generation charge is returned), and the
+        files stay available at ``result_urls``.
+
+        Args:
+            delivery_id: ``delivery["id"]`` from a generation result.
+
+        Returns:
+            :class:`fotohub.DeliveryRecord` -- the ``delivery`` object of the response.
+
+        Raises:
+            ValueError: ``delivery_id`` is empty or malformed. Nothing is sent.
+            FotoHubError: 404 for an unknown id or another account's delivery.
+        """
+        return _unwrap_delivery((await self._request("GET", _delivery_path(delivery_id))).json())
 
     async def get_tryon_status(self, job_id: str) -> dict[str, Any]:
         """Check the status of a try-on job."""
