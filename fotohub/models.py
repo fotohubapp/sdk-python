@@ -382,7 +382,8 @@ class Delivery(TypedDict, total=False):
     error_code: Optional[str]
     #: Human-readable reason, set when ``status`` is ``failed``.
     error: Optional[str]
-    #: When ``failed``: whether the generation charge was returned to the wallet.
+    #: When ``failed``: whether the generation charge was refunded automatically. ``False``
+    #: means it was not (yet): support refunds it manually.
     refunded: Optional[bool]
     #: Delivery attempts made so far (up to 4 for transient errors).
     attempts: int
