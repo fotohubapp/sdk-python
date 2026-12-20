@@ -50,7 +50,7 @@ DEFAULT_PREMIUM_CHAT_MODEL = DEFAULT_CLAUDE_MODEL
 DEFAULT_BEDROCK_MODEL = DEFAULT_CLAUDE_MODEL
 DEFAULT_MUSIC_MODEL = "minimax"
 DEFAULT_SPEECH_MODEL = "google"
-SDK_VERSION = "1.14.0"
+SDK_VERSION = "1.14.1"
 
 #: Header the API reads to de-duplicate a retried charged request. The SDK sends
 #: one automatically on every guarded POST — see `_idempotency_key_for`.
