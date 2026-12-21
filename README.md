@@ -107,7 +107,7 @@ result = client.generate_image(
 
 for url in result["images"]:
     print(url)
-print(f"{result['credits_used']} credits, ${result['billing']['usd_charged']}")
+print(f"${result['cost_usd']} charged")
 ```
 
 `guidance_scale` and `steps` are not accepted by this endpoint — passing them
@@ -144,7 +144,7 @@ result = client.generate_video(
     aspect_ratio="16:9",
 )
 print(result["video_url"])
-print(f"{result['credits_used']} credits")
+print(f"${result['cost_usd']} charged")
 ```
 
 `wait_for_video()` still exists but is deprecated — it emits a
@@ -178,7 +178,7 @@ result = client.generate_seedance(
     generate_audio=True,        # free
 )
 print(result["video_url"])
-print(f"{result['credits_used']} credits")   # ~435 for 30s @ 720p
+print(f"${result['cost_usd']} charged")   # priced per second and resolution
 ```
 
 Rates are per second: **14.5 credits/s at 720p**, **6.4 at 480p**. Draft at 480p
@@ -230,7 +230,7 @@ track = client.generate_music(
     genre="electronic",
     instrumental=True,
 )
-print(track["audio_url"], track["duration"], track["credits_used"])
+print(track["audio_url"], track["duration"], track["cost_usd"])
 
 sfx = client.generate_sfx(prompt="Heavy wooden door slamming shut", duration=5)
 print(sfx["audio_url"])
@@ -300,7 +300,7 @@ response = client.chat(
     max_tokens=1000,
 )
 print(response["choices"][0]["message"]["content"])
-print(response["credits_used"])
+print(response["cost_usd"])
 ```
 
 Current chat models: `gpt-5.6-sol` (most capable), `gpt-5.6-terra` (balanced),
@@ -310,7 +310,7 @@ former chat models) return `400 model_not_available`; `gpt-4o` is served as
 `gpt-5.4`. `chat_claude()` and `chat_bedrock()` keep their names and paths but
 now take the same GPT ids (default `gpt-5.6-terra`) and a `system=` prompt.
 
-`credits_used` is the authoritative charge; `usage` is passed through from the
+`cost_usd` (USD, also `billing.cost_usd`) is the authoritative charge; `usage` is passed through from the
 provider and can be `{}`.
 
 ### Streaming Chat
@@ -852,8 +852,8 @@ client = FotoHub(api_key="fh_live_...")
 
 result = client.generate_image(prompt="test")
 url: str = result["images"][0]
-credits: float = result["credits_used"]
-charged: float = result["billing"]["usd_charged"]
+cost: float = result["cost_usd"]
+charged: float = result["billing"]["cost_usd"]
 ```
 
 `fotohub.models` also ships Pydantic v2 models (`ImageGenerationResponse`,
@@ -894,6 +894,13 @@ mypy fotohub/
 Please ensure all tests pass and type checks are clean before submitting a pull request.
 
 ## Changelog
+
+### 1.14.3 (December 2026)
+
+- Docs only: the README examples read the charge from `cost_usd` (the API is prepaid in
+  USD and does not send `credits_used`), and the `get_3d_status` / `apply_video_auto_edit`
+  docstrings name `FotoHubError` (`status_code` 404) instead of a `NotFoundError` class
+  that does not exist.
 
 ### 1.14.2 (December 2026)
 

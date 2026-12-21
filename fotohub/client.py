@@ -51,7 +51,7 @@ DEFAULT_PREMIUM_CHAT_MODEL = DEFAULT_CLAUDE_MODEL
 DEFAULT_BEDROCK_MODEL = DEFAULT_CLAUDE_MODEL
 DEFAULT_MUSIC_MODEL = "minimax"
 DEFAULT_SPEECH_MODEL = "google"
-SDK_VERSION = "1.14.2"
+SDK_VERSION = "1.14.3"
 
 #: Header the API reads to de-duplicate a retried charged request. The SDK sends
 #: one automatically on every guarded POST — see `_idempotency_key_for`.
@@ -2334,7 +2334,7 @@ class FotoHub(_BaseClient):
         Returns:
             Dict with a fresh `url`, plus `model`, `format` and `stats`.
             `status` is always "completed" -- an unfinished generation is never
-            stored. Raises `NotFoundError` if the id is not yours.
+            stored. Raises `FotoHubError` (`status_code` 404) if the id is not yours.
         """
         response = self._request("GET", f"/v1/ai/generate/3d/{job_id}")
         return response.json()
@@ -3493,7 +3493,7 @@ class FotoHub(_BaseClient):
             SaveConflictError: 409 ``save-conflict`` (``current_save_rev``); the
                 project moved past ``expected_save_rev`` (default: the revision
                 the run started from). The draft is kept.
-            NotFoundError: 404 ``draft-not-found``: applied already, or expired.
+            FotoHubError: 404 ``draft-not-found``: applied already, or expired.
         """
         body = _drop_none({"expectedSaveRev": expected_save_rev})
         response = self._request(
@@ -6123,7 +6123,7 @@ class AsyncFotoHub(_BaseClient):
             SaveConflictError: 409 ``save-conflict`` (``current_save_rev``); the
                 project moved past ``expected_save_rev`` (default: the revision
                 the run started from). The draft is kept.
-            NotFoundError: 404 ``draft-not-found``: applied already, or expired.
+            FotoHubError: 404 ``draft-not-found``: applied already, or expired.
         """
         body = _drop_none({"expectedSaveRev": expected_save_rev})
         response = await self._request(

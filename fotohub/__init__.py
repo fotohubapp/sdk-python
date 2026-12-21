@@ -44,7 +44,7 @@ from .exceptions import (
 from .models import Delivery, DeliveryRecord, OutputTarget
 from .streaming import AsyncChatStream, ChatStream
 
-__version__ = "1.14.2"
+__version__ = "1.14.3"
 
 __all__ = [
     # Clients
